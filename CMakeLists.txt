@@ -1,0 +1,32 @@
+cmake_minimum_required(VERSION 3.16)
+project(DeviceDataService LANGUAGES CXX)
+
+find_package(Threads REQUIRED)
+
+option(ENABLE_TSAN "Enable ThreadSanitizer" OFF)
+
+function(configure_target target_name)
+    target_include_directories(${target_name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(${target_name} PRIVATE cxx_std_17)
+    target_compile_options(${target_name} PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    target_link_libraries(${target_name} PRIVATE Threads::Threads)
+
+    if(ENABLE_TSAN)
+        target_compile_options(${target_name} PRIVATE -g -O1 -fsanitize=thread)
+        target_link_options(${target_name} PRIVATE -fsanitize=thread)
+    elseif(CMAKE_BUILD_TYPE STREQUAL "Debug")
+        target_compile_options(${target_name} PRIVATE -g -O1 -fsanitize=address,undefined)
+        target_link_options(${target_name} PRIVATE -fsanitize=address,undefined)
+    endif()
+endfunction()
+
+add_executable(device_service src/server_main.cpp)
+configure_target(device_service)
+
+add_executable(stress_client src/stress_client.cpp)
+configure_target(stress_client)
+
+enable_testing()
+add_executable(service_unit_tests tests/unit_tests.cpp)
+configure_target(service_unit_tests)
+add_test(NAME ServiceUnitTests COMMAND service_unit_tests)
