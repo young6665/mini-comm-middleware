@@ -1,8 +1,9 @@
 #include "config.hpp"
 #include "device_store.hpp"
 #include "fd_guard.hpp"
-#include "protocol.hpp"
+#include "Linux_Learn/mini-comm-middleware/include/protocol.hpp"
 #include "thread_pool.hpp"
+#include "topic_broker.hpp"
 
 #include <arpa/inet.h>
 #include <cerrno>
@@ -107,10 +108,12 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    // 注意生命期顺序：共享状态先于 ThreadPool 构造，退出时 ThreadPool 先析构回收线程
     svc::DeviceStore store(cfg.max_records_per_device);
-    ThreadPool pool(cfg.worker_threads);
+    comm::TopicBroker broker;
     std::mutex out_mtx;
     std::queue<OutboundFrame> out_queue;
+    ThreadPool pool(cfg.worker_threads);
 
     std::unordered_map<int, ClientConn> conns;
     std::uint64_t next_conn_id = 1;
@@ -142,12 +145,17 @@ int main(int argc, char* argv[]) {
         return true;
     };
 
+    // 关键接入点：连接断开时自动清理 TopicBroker 中的全部订阅，防止死连接泄漏
     auto close_client = [&](int fd) {
+        auto it = conns.find(fd);
+        if (it != conns.end()) {
+            broker.remove_client(it->second.conn_id);
+        }
         ::epoll_ctl(epoll_fd.get(), EPOLL_CTL_DEL, fd, nullptr);
         conns.erase(fd);
     };
 
-    std::cout << "[Main-IO] DeviceDataService 启动成功 | 端口=" << cfg.port
+    std::cout << "[Main-IO] MiniCommMiddleware 启动成功 | 端口=" << cfg.port
               << " | 线程数=" << cfg.worker_threads
               << " | 单设备容量=" << cfg.max_records_per_device << "\n";
 
@@ -251,13 +259,55 @@ int main(int argc, char* argv[]) {
                         std::uint64_t target_gen = it->second.conn_id;
                         pool.submit([&, target_fd, target_gen, payload = std::move(payload)]() {
                             auto req = svc::parse_device_request(payload);
-                            std::string resp_json;
+                            std::vector<OutboundFrame> batch;
+
                             if (!req) {
-                                resp_json = R"({"status":"ERR","reason":"invalid_payload"})";
+                                batch.push_back(OutboundFrame{
+                                    target_fd, target_gen,
+                                    svc::pack_frame(R"({"status":"ERR","reason":"invalid_payload"})")});
+                            } else if (req->type == svc::RequestType::kSub) {
+                                bool ok = broker.subscribe(req->topic, target_fd, target_gen);
+                                std::string ack = std::string(R"({"status":")") +
+                                                  (ok ? "OK" : "ERR") +
+                                                  R"(","op":"SUB","topic":")" + req->topic + R"("})";
+                                batch.push_back(OutboundFrame{
+                                    target_fd, target_gen, svc::pack_frame(ack)});
+                            } else if (req->type == svc::RequestType::kUnsub) {
+                                bool ok = broker.unsubscribe(req->topic, target_gen);
+                                std::string ack = std::string(R"({"status":")") +
+                                                  (ok ? "OK" : "ERR") +
+                                                  R"(","op":"UNSUB","topic":")" + req->topic + R"("})";
+                                batch.push_back(OutboundFrame{
+                                    target_fd, target_gen, svc::pack_frame(ack)});
+                            } else if (req->type == svc::RequestType::kPub) {
+                                // 1. 读锁内获取订阅者快照并立刻解锁，绝不嵌套抢 out_mtx
+                                auto subs = broker.get_subscribers(req->topic);
+
+                                // 2. 广播帧只序列化打包一次，复用到所有订阅者
+                                std::ostringstream msg_oss;
+                                msg_oss << R"({"cmd":"MSG","topic":")" << req->topic
+                                        << R"(","ts_ns":)" << req->ts_ns
+                                        << R"(,"data":")" << req->data << R"("})";
+                                std::string packed_broadcast = svc::pack_frame(msg_oss.str());
+
+                                batch.reserve(subs.size() + 1);
+                                for (const auto& sub : subs) {
+                                    batch.push_back(OutboundFrame{
+                                        sub.fd, sub.conn_id, packed_broadcast});
+                                }
+
+                                // 3. 回复发布端 ACK（携带实际投递人数）
+                                std::ostringstream ack_oss;
+                                ack_oss << R"({"status":"OK","op":"PUB","topic":")" << req->topic
+                                        << R"(","delivered":)" << subs.size() << "}";
+                                batch.push_back(OutboundFrame{
+                                    target_fd, target_gen, svc::pack_frame(ack_oss.str())});
                             } else if (req->type == svc::RequestType::kReport) {
                                 store.add_record(req->device_id, req->temp);
-                                resp_json = R"({"status":"OK","op":"REPORT","device_id":)" +
-                                            std::to_string(req->device_id) + "}";
+                                std::string ack = R"({"status":"OK","op":"REPORT","device_id":)" +
+                                                  std::to_string(req->device_id) + "}";
+                                batch.push_back(OutboundFrame{
+                                    target_fd, target_gen, svc::pack_frame(ack)});
                             } else {
                                 auto history = store.query_by_device(req->device_id);
                                 double latest_temp = history.empty() ? 0.0 : history.back().temp;
@@ -265,13 +315,16 @@ int main(int argc, char* argv[]) {
                                 oss << R"({"status":"OK","op":"QUERY","device_id":)"
                                     << req->device_id << R"(,"count":)" << history.size()
                                     << R"(,"latest_temp":)" << latest_temp << "}";
-                                resp_json = oss.str();
+                                batch.push_back(OutboundFrame{
+                                    target_fd, target_gen, svc::pack_frame(oss.str())});
                             }
 
+                            // 统一批量入队并仅按一次 eventfd 门铃
                             {
                                 std::lock_guard<std::mutex> lk(out_mtx);
-                                out_queue.push(OutboundFrame{
-                                    target_fd, target_gen, svc::pack_frame(resp_json)});
+                                for (auto& frame : batch) {
+                                    out_queue.push(std::move(frame));
+                                }
                             }
                             std::uint64_t sig = 1;
                             [[maybe_unused]] ssize_t w = ::write(wake_fd.get(), &sig, sizeof(sig));
@@ -294,6 +347,8 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    std::cout << "\n[Main-IO] 收到退出信号，累计存储设备记录=" << store.total_records() << " 条，安全退出。\n";
+    pool.shutdown();
+    std::cout << "\n[Main-IO] 收到退出信号，累计设备记录=" << store.total_records()
+              << " 条，活跃主题=" << broker.topic_count() << " 个，安全退出。\n";
     return 0;
 }

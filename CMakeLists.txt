@@ -30,3 +30,14 @@ enable_testing()
 add_executable(service_unit_tests tests/unit_tests.cpp)
 configure_target(service_unit_tests)
 add_test(NAME ServiceUnitTests COMMAND service_unit_tests)
+
+add_executable(pubsub_bench src/pubsub_bench.cpp)
+configure_target(pubsub_bench)
+
+add_executable(test_sys_metrics tests/test_sys_metrics.cpp)
+configure_target(test_sys_metrics)
+add_test(NAME SysMetricsTests COMMAND test_sys_metrics)
+
+add_executable(test_pubsub_latency tests/test_pubsub_latency.cpp)
+configure_target(test_pubsub_latency)
+add_test(NAME PubSubLatencyTests COMMAND test_pubsub_latency)
