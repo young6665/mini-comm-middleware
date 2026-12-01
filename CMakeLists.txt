@@ -41,3 +41,13 @@ add_test(NAME SysMetricsTests COMMAND test_sys_metrics)
 add_executable(test_pubsub_latency tests/test_pubsub_latency.cpp)
 configure_target(test_pubsub_latency)
 add_test(NAME PubSubLatencyTests COMMAND test_pubsub_latency)
+
+# 阶段 3：共享内存零拷贝环形队列单元测试与基准压测
+add_executable(shm_ring_tests tests/test_shm_ring.cpp)
+target_include_directories(shm_ring_tests PRIVATE include)
+target_link_libraries(shm_ring_tests PRIVATE Threads::Threads rt)
+add_test(NAME ShmRingTests COMMAND shm_ring_tests)
+
+add_executable(shm_bench src/shm_bench.cpp)
+target_include_directories(shm_bench PRIVATE include)
+target_link_libraries(shm_bench PRIVATE Threads::Threads rt)
