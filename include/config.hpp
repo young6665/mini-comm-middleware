@@ -12,8 +12,13 @@ struct ServerConfig {
     std::uint16_t port = 8080;
     std::size_t worker_threads = 4;
     std::size_t max_records_per_device = 100;
-};
 
+    // 阶段 4 新增遥测配置
+    std::string node_id = "node_local";
+    std::uint32_t metrics_interval_ms = 500;
+    double cpu_warn_threshold = 80.0;
+    double mem_warn_threshold = 85.0;
+};
 inline std::string trim(std::string_view sv) {
     const auto first = sv.find_first_not_of(" \t\r\n");
     if (first == std::string_view::npos) {

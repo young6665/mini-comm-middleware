@@ -91,6 +91,20 @@ public:
         return snapshot;
     };
 
+    std::size_t client_topic_count(std::uint64_t conn_id) const {
+    // 1. 加共享读锁（使用类里已有的 mtx_）
+    std::shared_lock lock(mtx_);
+
+    // 2. 在反向表查找 conn_id（迭代器用 auto 推导）
+    auto it = conn_to_topics_.find(conn_id);
+    if (it == conn_to_topics_.end()) {
+        return 0;
+    }
+
+    // 3. it->second 就是对应的 unordered_set<std::string>
+    return it->second.size();
+    }
+
     std::size_t topic_count() const {
         std::shared_lock lock(mtx_);
         return topic_to_subs_.size();

@@ -1,9 +1,10 @@
 #include "config.hpp"
 #include "device_store.hpp"
 #include "fd_guard.hpp"
-#include "Linux_Learn/mini-comm-middleware/include/protocol.hpp"
+#include "../include/protocol.hpp"
 #include "thread_pool.hpp"
 #include "topic_broker.hpp"
+#include "sys_metrics.hpp"
 
 #include <arpa/inet.h>
 #include <cerrno>
@@ -21,6 +22,10 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <iomanip>
 
 namespace {
 
@@ -114,6 +119,79 @@ int main(int argc, char* argv[]) {
     std::mutex out_mtx;
     std::queue<OutboundFrame> out_queue;
     ThreadPool pool(cfg.worker_threads);
+
+    // 放在 ThreadPool pool(cfg.worker_threads); 之后：
+    comm::MetricsConfig mcfg;
+    mcfg.module_id = cfg.node_id;
+    mcfg.cpu_warn_threshold = cfg.cpu_warn_threshold;
+    mcfg.mem_warn_threshold = cfg.mem_warn_threshold;
+    comm::SysMetricsCollector collector(mcfg);
+    (void)collector.sample();  // 首次采样：建立 CPU 时间片基准
+
+    std::atomic<bool> telemetry_stop{false};
+    std::mutex telemetry_mtx;
+    std::condition_variable telemetry_cv;
+    std::uint64_t telemetry_sent_batches = 0;
+
+    std::thread telemetry_thread([&]() {
+        while (true) {
+            // 1. 使用 std::unique_lock 加锁 telemetry_mtx，调用 telemetry_cv.wait_for
+            //    等待 cfg.metrics_interval_ms 毫秒，唤醒条件为 telemetry_stop.load() == true；
+            //    若唤醒后发现 telemetry_stop 为 true，直接 break 退出循环
+
+            {
+                std::unique_lock<std::mutex> lock(telemetry_mtx);
+                telemetry_cv.wait_for(
+                    lock,
+                    std::chrono::milliseconds(cfg.metrics_interval_ms),
+                    [&]() {return telemetry_stop.load(std::memory_order_acquire);}
+                );
+                if(telemetry_stop == true){break;}
+            }
+            // 2. 调用 auto snap = collector.sample();
+            //    若 snap.has_error() 为 true，则跳过本轮（continue）
+            auto snap = collector.sample();    
+            if(snap.has_error()){
+                continue;
+            }
+    
+            // 3. 调用 auto subs = broker.get_subscribers("sys/metrics");
+            //    若 subs.empty() 为 true（当前无人订阅），直接 continue 避免无效开销
+            auto subs = broker.get_subscribers("sys/metrics");
+            if(subs.empty()){
+                continue;
+            }
+            // 4. 构造 payloads：
+            //    - 先用 std::ostringstream 拼出 data 字段（如 "node=...,cpu_pct=...,cpu_avg=...,mem_pct=...,alert=..."）
+            //    - 再拼出完整 JSON：R"({"cmd":"MSG","topic":"sys/metrics","ts_ns":)" << svc::steady_now_ns() << R"(,"data":")" << ... << R"("})"
+            //    - 调用 svc::pack_frame(...) 打包成二进制帧
+            std::ostringstream data_oss;
+            data_oss << std::fixed << std::setprecision(1)
+                    << "node=" << snap.module_id
+                    << ",cpu_pct=" << snap.cpu_usage_pct
+                    << ",mem_pct=" << snap.mem_usage_pct
+                    << ",alert=" << (snap.has_alert() ? 1 : 0);
+            
+            std::ostringstream msg_oss;
+            msg_oss << R"({"cmd":"MSG","topic":"sys/metrics","ts_ns":)"
+                        << svc::steady_now_ns()
+                        << R"(,"data":")" << data_oss.str() << R"("})";
+            std::string packed = svc::pack_frame(msg_oss.str());
+
+            // 5. 加锁 out_mtx，遍历 subs 将 OutboundFrame{sub.fd, sub.conn_id, packed} 推入 out_queue；
+            //    解锁后递增 telemetry_sent_batches，并向 wake_fd 写入 std::uint64_t sig = 1 唤醒主线程
+            {
+                std::lock_guard<std::mutex> lock(out_mtx);
+                for(const auto& sub : subs){
+                    out_queue.push(OutboundFrame{sub.fd, sub.conn_id, packed});
+                }
+            }
+
+            ++telemetry_sent_batches;
+            std::uint64_t sig = 1;
+            [[maybe_unused]] ssize_t w = ::write(wake_fd.get(),&sig,sizeof(sig));
+        }
+    });
 
     std::unordered_map<int, ClientConn> conns;
     std::uint64_t next_conn_id = 1;
@@ -345,10 +423,20 @@ int main(int argc, char* argv[]) {
                 }
             }
         }
+
+    }
+    {
+        std::lock_guard<std::mutex> lk(telemetry_mtx);
+        telemetry_stop.store(true, std::memory_order_release);
+    }
+    telemetry_cv.notify_all();
+    if (telemetry_thread.joinable()) {
+        telemetry_thread.join();
     }
 
     pool.shutdown();
-    std::cout << "\n[Main-IO] 收到退出信号，累计设备记录=" << store.total_records()
-              << " 条，活跃主题=" << broker.topic_count() << " 个，安全退出。\n";
+    std::cout << "\n[Main-IO] 收到退出信号，遥测广播批次数=" << telemetry_sent_batches
+                << "，累计设备记录=" << store.total_records()
+                << " 条，活跃主题=" << broker.topic_count() << " 个，安全退出。\n";
     return 0;
 }

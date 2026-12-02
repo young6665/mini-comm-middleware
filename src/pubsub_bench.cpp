@@ -1,6 +1,6 @@
 #include "fd_guard.hpp"
 #include "latency_stats.hpp"
-#include "Linux_Learn/mini-comm-middleware/include/protocol.hpp"
+#include "../include/protocol.hpp"
 
 #include <arpa/inet.h>
 #include <atomic>

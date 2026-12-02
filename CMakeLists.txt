@@ -51,3 +51,6 @@ add_test(NAME ShmRingTests COMMAND shm_ring_tests)
 add_executable(shm_bench src/shm_bench.cpp)
 target_include_directories(shm_bench PRIVATE include)
 target_link_libraries(shm_bench PRIVATE Threads::Threads rt)
+
+add_executable(telemetry_sub_client src/telemetry_sub_client.cpp)
+configure_target(telemetry_sub_client)
